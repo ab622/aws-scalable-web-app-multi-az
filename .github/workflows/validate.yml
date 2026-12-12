@@ -40,7 +40,7 @@ jobs:
           terraform_version: '1.9.8'
 
       - name: Check Terraform formatting
-        run: terraform fmt -check -recursive infra/terraform
+        run: terraform fmt -check -diff -recursive infra/terraform
 
       - name: Initialize & validate Terraform configuration
         working-directory: infra/terraform

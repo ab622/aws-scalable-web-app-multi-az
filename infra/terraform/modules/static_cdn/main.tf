@@ -151,7 +151,7 @@ resource "aws_s3_bucket_policy" "static" {
   bucket = aws_s3_bucket.static.id
 
   policy = jsonencode({
-    Version   = "2012-10-17"
+    Version = "2012-10-17"
     Statement = [
       {
         Sid       = "AllowCloudFrontOACReadOnly"
@@ -170,7 +170,7 @@ resource "aws_s3_bucket_policy" "static" {
         Effect    = "Deny"
         Principal = "*"
         Action    = "s3:*"
-        Resource  = [
+        Resource = [
           aws_s3_bucket.static.arn,
           "${aws_s3_bucket.static.arn}/*"
         ]
