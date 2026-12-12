@@ -1,0 +1,638 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  CloudPulse Layer 04 — Compute, Load Balancing, Edge WAF & DNS.
+  Provisions AWS WAFv2 (OWASP Top 10 + Rate Limiting), Internet-facing ALB with
+  Layer 7 listener rules, hardened EC2 Launch Template (AL2023, IMDSv2, encrypted gp3,
+  SSM Session Manager), Multi-AZ Auto Scaling Group (Target Tracking + Step Scaling),
+  and optional Route 53 Alias DNS + Health Check.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label:
+          default: Project & Environment
+        Parameters:
+          - ProjectName
+          - Environment
+      - Label:
+          default: Compute & Auto Scaling
+        Parameters:
+          - InstanceType
+          - LatestAmiId
+          - MinSize
+          - DesiredCapacity
+          - MaxSize
+          - TargetCpuUtilization
+      - Label:
+          default: Security & Optional Custom Domain
+        Parameters:
+          - WafRateLimitPer5Min
+          - DomainName
+          - HostedZoneId
+          - CertificateArn
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: cloudpulse
+    AllowedPattern: '^[a-z][a-z0-9-]{2,20}$'
+  Environment:
+    Type: String
+    Default: prod
+    AllowedValues: [dev, staging, prod]
+  InstanceType:
+    Type: String
+    Default: t3.micro
+    Description: EC2 instance type for private application servers.
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+    Description: Dynamically resolved latest Amazon Linux 2023 x86_64 AMI via SSM Public Parameter.
+  MinSize:
+    Type: Number
+    Default: 2
+    MinValue: 1
+    MaxValue: 10
+  DesiredCapacity:
+    Type: Number
+    Default: 2
+    MinValue: 1
+    MaxValue: 10
+  MaxSize:
+    Type: Number
+    Default: 6
+    MinValue: 2
+    MaxValue: 20
+  TargetCpuUtilization:
+    Type: Number
+    Default: 50
+    MinValue: 20
+    MaxValue: 85
+    Description: Target average CPU utilization percentage for ASG target-tracking policy.
+  WafRateLimitPer5Min:
+    Type: Number
+    Default: 1500
+    MinValue: 100
+    MaxValue: 20000000
+    Description: Maximum requests allowed per IP within a 5-minute window before WAF blocks.
+  DomainName:
+    Type: String
+    Default: ''
+    Description: Optional FQDN for Route 53 Alias record (e.g., status.example.com).
+  HostedZoneId:
+    Type: String
+    Default: ''
+    Description: Route 53 Hosted Zone ID (required when DomainName is set).
+  CertificateArn:
+    Type: String
+    Default: ''
+    Description: Optional ACM certificate ARN in this Region to enable HTTPS on the ALB.
+
+Conditions:
+  HasDomain: !And
+    - !Not [!Equals [!Ref DomainName, '']]
+    - !Not [!Equals [!Ref HostedZoneId, '']]
+  HasCertificate: !Not [!Equals [!Ref CertificateArn, '']]
+  NoCertificate: !Equals [!Ref CertificateArn, '']
+
+Resources:
+  # ============================================================================
+  # AWS WAFv2 Regional Web ACL (OWASP Top 10 + Per-IP Rate Limiting)
+  # ============================================================================
+  ApplicationWebACL:
+    Type: AWS::WAFv2::WebACL
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-alb-waf'
+      Scope: REGIONAL
+      Description: OWASP Top 10 managed rule sets and per-IP rate limiting for CloudPulse ALB
+      DefaultAction:
+        Allow: {}
+      VisibilityConfig:
+        SampledRequestsEnabled: true
+        CloudWatchMetricsEnabled: true
+        MetricName: !Sub '${ProjectName}-${Environment}-waf'
+      Rules:
+        - Name: AWSManagedRulesCommonRuleSet
+          Priority: 10
+          OverrideAction:
+            None: {}
+          Statement:
+            ManagedRuleGroupStatement:
+              VendorName: AWS
+              Name: AWSManagedRulesCommonRuleSet
+          VisibilityConfig:
+            SampledRequestsEnabled: true
+            CloudWatchMetricsEnabled: true
+            MetricName: !Sub '${ProjectName}-${Environment}-waf-common'
+        - Name: AWSManagedRulesSQLiRuleSet
+          Priority: 20
+          OverrideAction:
+            None: {}
+          Statement:
+            ManagedRuleGroupStatement:
+              VendorName: AWS
+              Name: AWSManagedRulesSQLiRuleSet
+          VisibilityConfig:
+            SampledRequestsEnabled: true
+            CloudWatchMetricsEnabled: true
+            MetricName: !Sub '${ProjectName}-${Environment}-waf-sqli'
+        - Name: AWSManagedRulesKnownBadInputsRuleSet
+          Priority: 30
+          OverrideAction:
+            None: {}
+          Statement:
+            ManagedRuleGroupStatement:
+              VendorName: AWS
+              Name: AWSManagedRulesKnownBadInputsRuleSet
+          VisibilityConfig:
+            SampledRequestsEnabled: true
+            CloudWatchMetricsEnabled: true
+            MetricName: !Sub '${ProjectName}-${Environment}-waf-bad-inputs'
+        - Name: AWSManagedRulesAmazonIpReputationList
+          Priority: 40
+          OverrideAction:
+            None: {}
+          Statement:
+            ManagedRuleGroupStatement:
+              VendorName: AWS
+              Name: AWSManagedRulesAmazonIpReputationList
+          VisibilityConfig:
+            SampledRequestsEnabled: true
+            CloudWatchMetricsEnabled: true
+            MetricName: !Sub '${ProjectName}-${Environment}-waf-ip-reputation'
+        - Name: RateLimitPerSourceIP
+          Priority: 50
+          Action:
+            Block: {}
+          Statement:
+            RateBasedStatement:
+              Limit: !Ref WafRateLimitPer5Min
+              AggregateKeyType: IP
+          VisibilityConfig:
+            SampledRequestsEnabled: true
+            CloudWatchMetricsEnabled: true
+            MetricName: !Sub '${ProjectName}-${Environment}-waf-rate-limit'
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+
+  # ============================================================================
+  # Application Load Balancer, Target Group & Layer 7 Listener Rules
+  # ============================================================================
+  ApplicationLoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-alb'
+      Scheme: internet-facing
+      Type: application
+      IpAddressType: ipv4
+      Subnets:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-PublicSubnetA'
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-PublicSubnetB'
+      SecurityGroups:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlbSecurityGroup'
+      LoadBalancerAttributes:
+        - Key: routing.http.drop_invalid_header_fields.enabled
+          Value: 'true'
+        - Key: idle_timeout.timeout_seconds
+          Value: '60'
+        - Key: deletion_protection.enabled
+          Value: 'false'
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectName}-${Environment}-alb'
+        - Key: Project
+          Value: !Ref ProjectName
+
+  WebAclAssociation:
+    Type: AWS::WAFv2::WebACLAssociation
+    Properties:
+      ResourceArn: !Ref ApplicationLoadBalancer
+      WebACLArn: !GetAtt ApplicationWebACL.Arn
+
+  AppTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-tg'
+      VpcId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-VpcId'
+      Protocol: HTTP
+      Port: 8000
+      TargetType: instance
+      HealthCheckEnabled: true
+      HealthCheckProtocol: HTTP
+      HealthCheckPath: /health
+      HealthCheckIntervalSeconds: 15
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Matcher:
+        HttpCode: '200'
+      TargetGroupAttributes:
+        - Key: deregistration_delay.timeout_seconds
+          Value: '30'
+        - Key: stickiness.enabled
+          Value: 'false'
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectName}-${Environment}-tg'
+
+  HttpListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref ApplicationLoadBalancer
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        - !If
+          - HasCertificate
+          - Type: redirect
+            RedirectConfig:
+              Protocol: HTTPS
+              Port: '443'
+              StatusCode: HTTP_301
+          - Type: forward
+            TargetGroupArn: !Ref AppTargetGroup
+
+  HttpsListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Condition: HasCertificate
+    Properties:
+      LoadBalancerArn: !Ref ApplicationLoadBalancer
+      Port: 443
+      Protocol: HTTPS
+      SslPolicy: ELBSecurityPolicy-TLS13-1-2-2021-06
+      Certificates:
+        - CertificateArn: !Ref CertificateArn
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref AppTargetGroup
+
+  # Layer 7 Listener Rules (Active on HTTP when no cert, or HTTPS when cert is attached)
+  HttpBlockAdminRule:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Condition: NoCertificate
+    Properties:
+      ListenerArn: !Ref HttpListener
+      Priority: 10
+      Conditions:
+        - Field: path-pattern
+          PathPatternConfig:
+            Values:
+              - /admin
+              - /admin/*
+      Actions:
+        - Type: fixed-response
+          FixedResponseConfig:
+            StatusCode: '403'
+            ContentType: application/json
+            MessageBody: '{"error":"forbidden","message":"Administrative paths are blocked at the ALB layer."}'
+
+  HttpApiRouteRule:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Condition: NoCertificate
+    Properties:
+      ListenerArn: !Ref HttpListener
+      Priority: 20
+      Conditions:
+        - Field: path-pattern
+          PathPatternConfig:
+            Values:
+              - /api/*
+      Actions:
+        - Type: forward
+          TargetGroupArn: !Ref AppTargetGroup
+
+  HttpsBlockAdminRule:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Condition: HasCertificate
+    Properties:
+      ListenerArn: !Ref HttpsListener
+      Priority: 10
+      Conditions:
+        - Field: path-pattern
+          PathPatternConfig:
+            Values:
+              - /admin
+              - /admin/*
+      Actions:
+        - Type: fixed-response
+          FixedResponseConfig:
+            StatusCode: '403'
+            ContentType: application/json
+            MessageBody: '{"error":"forbidden","message":"Administrative paths are blocked at the ALB layer."}'
+
+  HttpsApiRouteRule:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Condition: HasCertificate
+    Properties:
+      ListenerArn: !Ref HttpsListener
+      Priority: 20
+      Conditions:
+        - Field: path-pattern
+          PathPatternConfig:
+            Values:
+              - /api/*
+      Actions:
+        - Type: forward
+          TargetGroupArn: !Ref AppTargetGroup
+
+  # ============================================================================
+  # IAM Role & Instance Profile (SSM Session Manager + Least-Privilege Secrets)
+  # ============================================================================
+  AppInstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-ec2-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+        - arn:aws:iam::aws:policy/CloudWatchAgentServerPolicy
+      Policies:
+        - PolicyName: ReadRdsManagedSecretOnly
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ReadDbSecret
+                Effect: Allow
+                Action:
+                  - secretsmanager:GetSecretValue
+                  - secretsmanager:DescribeSecret
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DbSecretArn'
+              - Sid: ReadStaticArtifactBundle
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                Resource:
+                  - !Sub
+                    - 'arn:${AWS::Partition}:s3:::${BucketName}/releases/*'
+                    - BucketName:
+                        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-StaticBucketName'
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+
+  AppInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      InstanceProfileName: !Sub '${ProjectName}-${Environment}-ec2-profile'
+      Roles:
+        - !Ref AppInstanceRole
+
+  # ============================================================================
+  # Hardened EC2 Launch Template (AL2023, IMDSv2 Required, Encrypted gp3, No SSH)
+  # ============================================================================
+  AppLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: !Sub '${ProjectName}-${Environment}-lt'
+      VersionDescription: CloudPulse AL2023 immutable-style launch template
+      LaunchTemplateData:
+        ImageId: !Ref LatestAmiId
+        InstanceType: !Ref InstanceType
+        IamInstanceProfile:
+          Arn: !GetAtt AppInstanceProfile.Arn
+        SecurityGroupIds:
+          - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AppSecurityGroup'
+        Monitoring:
+          Enabled: true
+        MetadataOptions:
+          HttpEndpoint: enabled
+          HttpTokens: required
+          HttpPutResponseHopLimit: 1
+          InstanceMetadataTags: enabled
+        BlockDeviceMappings:
+          - DeviceName: /dev/xvda
+            Ebs:
+              VolumeType: gp3
+              VolumeSize: 20
+              Encrypted: true
+              DeleteOnTermination: true
+        TagSpecifications:
+          - ResourceType: instance
+            Tags:
+              - Key: Name
+                Value: !Sub '${ProjectName}-${Environment}-app'
+              - Key: Project
+                Value: !Ref ProjectName
+              - Key: Environment
+                Value: !Ref Environment
+        UserData:
+          Fn::Base64:
+            Fn::Sub:
+              - |
+                #!/bin/bash
+                set -euxo pipefail
+
+                dnf update -y
+                dnf install -y python3 python3-pip awscli
+
+                mkdir -p /opt/cloudpulse
+                aws s3 cp "s3://${StaticBucket}/releases/app.tar.gz" /tmp/app.tar.gz --region "${AWS::Region}"
+                tar -xzf /tmp/app.tar.gz -C /opt/cloudpulse
+
+                python3 -m venv /opt/cloudpulse/venv
+                /opt/cloudpulse/venv/bin/pip install --no-cache-dir -r /opt/cloudpulse/requirements.txt
+
+                cat <<'EOF' > /etc/systemd/system/cloudpulse.service
+                [Unit]
+                Description=CloudPulse Gunicorn Web Application
+                After=network-online.target
+                Wants=network-online.target
+
+                [Service]
+                Type=simple
+                User=ec2-user
+                WorkingDirectory=/opt/cloudpulse
+                Environment="AWS_REGION=${AWS::Region}"
+                Environment="APP_ENV=${Environment}"
+                Environment="DB_BACKEND=postgres"
+                Environment="DB_HOST=${DbEndpoint}"
+                Environment="DB_PORT=${DbPort}"
+                Environment="DB_NAME=${DbName}"
+                Environment="DB_SECRET_ARN=${DbSecretArn}"
+                Environment="STATIC_CDN_URL=https://${CloudFrontDomain}"
+                ExecStart=/opt/cloudpulse/venv/bin/gunicorn --workers 3 --bind 0.0.0.0:8000 --access-logfile - --error-logfile - app:app
+                Restart=always
+                RestartSec=5
+
+                [Install]
+                WantedBy=multi-user.target
+                EOF
+
+                chown -R ec2-user:ec2-user /opt/cloudpulse
+                systemctl daemon-reload
+                systemctl enable --now cloudpulse.service
+              - StaticBucket:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-StaticBucketName'
+                DbEndpoint:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DbEndpoint'
+                DbPort:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DbPort'
+                DbName:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DbName'
+                DbSecretArn:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DbSecretArn'
+                CloudFrontDomain:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-CloudFrontDomain'
+
+  # ============================================================================
+  # Auto Scaling Group + Target Tracking & Step Scaling Policies
+  # ============================================================================
+  AppAutoScalingGroup:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    Properties:
+      AutoScalingGroupName: !Sub '${ProjectName}-${Environment}-asg'
+      VPCZoneIdentifier:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AppSubnetA'
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AppSubnetB'
+      LaunchTemplate:
+        LaunchTemplateId: !Ref AppLaunchTemplate
+        Version: !GetAtt AppLaunchTemplate.LatestVersionNumber
+      MinSize: !Ref MinSize
+      DesiredCapacity: !Ref DesiredCapacity
+      MaxSize: !Ref MaxSize
+      TargetGroupARNs:
+        - !Ref AppTargetGroup
+      HealthCheckType: ELB
+      HealthCheckGracePeriod: 300
+      DefaultInstanceWarmup: 180
+      MetricsCollection:
+        - Granularity: 1Minute
+          Metrics:
+            - GroupInServiceInstances
+            - GroupPendingInstances
+            - GroupTotalInstances
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectName}-${Environment}-app'
+          PropagateAtLaunch: true
+        - Key: Project
+          Value: !Ref ProjectName
+          PropagateAtLaunch: true
+
+  CpuTargetTrackingPolicy:
+    Type: AWS::AutoScaling::ScalingPolicy
+    Properties:
+      AutoScalingGroupName: !Ref AppAutoScalingGroup
+      PolicyType: TargetTrackingScaling
+      TargetTrackingConfiguration:
+        PredefinedMetricSpecification:
+          PredefinedMetricType: ASGAverageCPUUtilization
+        TargetValue: !Ref TargetCpuUtilization
+        DisableScaleIn: false
+
+  RequestBurstStepScaleOutPolicy:
+    Type: AWS::AutoScaling::ScalingPolicy
+    Properties:
+      AutoScalingGroupName: !Ref AppAutoScalingGroup
+      PolicyType: StepScaling
+      AdjustmentType: ChangeInCapacity
+      MetricAggregationType: Average
+      EstimatedInstanceWarmup: 180
+      StepAdjustments:
+        - MetricIntervalLowerBound: 0
+          MetricIntervalUpperBound: 200
+          ScalingAdjustment: 1
+        - MetricIntervalLowerBound: 200
+          ScalingAdjustment: 2
+
+  RequestLowStepScaleInPolicy:
+    Type: AWS::AutoScaling::ScalingPolicy
+    Properties:
+      AutoScalingGroupName: !Ref AppAutoScalingGroup
+      PolicyType: StepScaling
+      AdjustmentType: ChangeInCapacity
+      MetricAggregationType: Average
+      StepAdjustments:
+        - MetricIntervalUpperBound: 0
+          ScalingAdjustment: -1
+
+  # ============================================================================
+  # Optional Route 53 Alias DNS Record & Endpoint Health Check
+  # ============================================================================
+  AppDnsAliasRecord:
+    Type: AWS::Route53::RecordSet
+    Condition: HasDomain
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Ref DomainName
+      Type: A
+      AliasTarget:
+        DNSName: !GetAtt ApplicationLoadBalancer.DNSName
+        HostedZoneId: !GetAtt ApplicationLoadBalancer.CanonicalHostedZoneID
+        EvaluateTargetHealth: true
+
+  Route53AlbHealthCheck:
+    Type: AWS::Route53::HealthCheck
+    Condition: HasDomain
+    Properties:
+      HealthCheckConfig:
+        Type: !If [HasCertificate, HTTPS, HTTP]
+        FullyQualifiedDomainName: !Ref DomainName
+        Port: !If [HasCertificate, 443, 80]
+        ResourcePath: /health
+        RequestInterval: 30
+        FailureThreshold: 3
+        MeasureLatency: true
+      HealthCheckTags:
+        - Key: Name
+          Value: !Sub '${ProjectName}-${Environment}-r53-hc'
+
+Outputs:
+  ApplicationURL:
+    Description: Public entry point for CloudPulse
+    Value: !If
+      - HasCertificate
+      - !If
+        - HasDomain
+        - !Sub 'https://${DomainName}'
+        - !Sub 'https://${ApplicationLoadBalancer.DNSName}'
+      - !If
+        - HasDomain
+        - !Sub 'http://${DomainName}'
+        - !Sub 'http://${ApplicationLoadBalancer.DNSName}'
+  AlbDnsName:
+    Description: ALB DNS name
+    Value: !GetAtt ApplicationLoadBalancer.DNSName
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AlbDnsName'
+  AlbFullName:
+    Description: ALB CloudWatch dimension name
+    Value: !GetAtt ApplicationLoadBalancer.LoadBalancerFullName
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AlbFullName'
+  TargetGroupFullName:
+    Description: Target Group CloudWatch dimension name
+    Value: !GetAtt AppTargetGroup.TargetGroupFullName
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-TargetGroupFullName'
+  AutoScalingGroupName:
+    Description: Application Auto Scaling Group name
+    Value: !Ref AppAutoScalingGroup
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AsgName'
+  WebAclMetricName:
+    Description: WAFv2 CloudWatch metric prefix
+    Value: !Sub '${ProjectName}-${Environment}-waf'
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-WafMetricName'
+  StepScaleOutPolicyArn:
+    Description: Step Scaling Scale-Out Policy ARN
+    Value: !Ref RequestBurstStepScaleOutPolicy
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-StepScaleOutArn'
+  StepScaleInPolicyArn:
+    Description: Step Scaling Scale-In Policy ARN
+    Value: !Ref RequestLowStepScaleInPolicy
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-StepScaleInArn'

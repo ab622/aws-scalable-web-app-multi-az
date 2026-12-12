@@ -1,0 +1,160 @@
+:root {
+  --bg: #0b1120;
+  --surface: #111827;
+  --surface-2: #1e293b;
+  --border: #293548;
+  --text: #f1f5f9;
+  --muted: #94a3b8;
+  --accent: #38bdf8;
+  --ok: #22c55e;
+  --warn: #f59e0b;
+  --crit: #ef4444;
+}
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+
+body {
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  background: radial-gradient(circle at top right, #172554 0%, var(--bg) 48%);
+  color: var(--text);
+  min-height: 100vh;
+  line-height: 1.5;
+  padding: 2rem 1rem 3rem;
+}
+
+.container { max-width: 980px; margin: 0 auto; display: grid; gap: 1.5rem; }
+
+.topbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-end;
+  gap: 1rem;
+  flex-wrap: wrap;
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 1.25rem;
+}
+
+.badge {
+  display: inline-block;
+  font-size: 0.72rem;
+  letter-spacing: 0.08em;
+  color: var(--accent);
+  font-weight: 700;
+  margin-bottom: 0.35rem;
+}
+
+h1 { font-size: 2rem; font-weight: 700; letter-spacing: -0.02em; }
+.subtitle { color: var(--muted); font-size: 0.95rem; margin-top: 0.2rem; }
+
+.node-pill {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 0.7rem 1rem;
+  display: flex;
+  flex-direction: column;
+  min-width: 210px;
+}
+
+.node-pill span { font-size: 0.7rem; text-transform: uppercase; color: var(--muted); letter-spacing: 0.06em; }
+.node-pill strong { font-size: 0.92rem; color: var(--accent); }
+.node-pill small { font-size: 0.75rem; color: var(--muted); }
+
+.grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 1rem;
+}
+
+.card, .panel {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 1.15rem;
+}
+
+.card-head { display: flex; justify-content: space-between; align-items: center; gap: 0.5rem; margin-bottom: 0.45rem; }
+.card h3 { font-size: 0.98rem; font-weight: 600; }
+.card p { font-size: 0.85rem; color: var(--muted); }
+
+.pill {
+  font-size: 0.7rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  padding: 0.2rem 0.55rem;
+  border-radius: 999px;
+}
+
+.pill.operational { background: rgba(34, 197, 94, 0.16); color: var(--ok); }
+.pill.minor { background: rgba(56, 189, 248, 0.16); color: var(--accent); }
+.pill.major { background: rgba(245, 158, 11, 0.16); color: var(--warn); }
+.pill.critical { background: rgba(239, 68, 68, 0.18); color: var(--crit); }
+
+.panel-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 1rem;
+  gap: 0.75rem;
+}
+
+.panel-head h2 { font-size: 1.05rem; }
+.meta { font-size: 0.78rem; color: var(--muted); }
+
+.form-row { display: grid; grid-template-columns: 1fr 120px 2fr auto; gap: 0.65rem; }
+@media (max-width: 740px) { .form-row { grid-template-columns: 1fr; } }
+
+input, select, button {
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text);
+  padding: 0.6rem 0.75rem;
+  font-size: 0.88rem;
+}
+
+button {
+  background: var(--accent);
+  color: #082f49;
+  font-weight: 700;
+  border: none;
+  cursor: pointer;
+}
+
+button.ghost {
+  background: transparent;
+  color: var(--muted);
+  border: 1px solid var(--border);
+  padding: 0.35rem 0.75rem;
+  font-weight: 600;
+}
+
+.feedback { margin-top: 0.65rem; font-size: 0.82rem; color: var(--ok); min-height: 1.2rem; }
+.feedback.error { color: var(--crit); }
+
+.timeline { list-style: none; display: grid; gap: 0.65rem; }
+.timeline li {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 0.75rem 0.9rem;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 1rem;
+  flex-wrap: wrap;
+}
+
+.timeline .empty { color: var(--muted); justify-content: center; }
+.timeline time { font-size: 0.75rem; color: var(--muted); }
+
+.footer {
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  font-size: 0.8rem;
+  color: var(--muted);
+  border-top: 1px solid var(--border);
+  padding-top: 1rem;
+}

@@ -1,0 +1,336 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  CloudPulse Layer 05 — Observability, Alerting & Step-Scaling Triggers.
+  Provisions an SNS Alerting Topic (with optional email subscription),
+  CloudWatch Alarms covering Compute, ALB, RDS, and Request-Burst Step Scaling,
+  and a unified 6-widget CloudWatch Operations Dashboard.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label:
+          default: Project & Environment
+        Parameters:
+          - ProjectName
+          - Environment
+      - Label:
+          default: Alerting & Thresholds
+        Parameters:
+          - AlertEmail
+          - RequestBurstThresholdPerTarget
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: cloudpulse
+    AllowedPattern: '^[a-z][a-z0-9-]{2,20}$'
+  Environment:
+    Type: String
+    Default: prod
+    AllowedValues: [dev, staging, prod]
+  AlertEmail:
+    Type: String
+    Default: ''
+    Description: Optional email address to receive CloudWatch alarm notifications via SNS.
+  RequestBurstThresholdPerTarget:
+    Type: Number
+    Default: 400
+    MinValue: 50
+    MaxValue: 50000
+    Description: Requests per target per minute threshold that triggers Step Scaling scale-out.
+
+Conditions:
+  HasAlertEmail: !Not [!Equals [!Ref AlertEmail, '']]
+
+Resources:
+  # ============================================================================
+  # SNS Topic & Optional Email Subscription
+  # ============================================================================
+  OperationsAlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub '${ProjectName}-${Environment}-ops-alerts'
+      DisplayName: !Sub 'CloudPulse (${Environment}) Alerts'
+      KmsMasterKeyId: alias/aws/sns
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+
+  OperationsAlertEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlertEmail
+    Properties:
+      TopicArn: !Ref OperationsAlertTopic
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+
+  # ============================================================================
+  # CloudWatch Alarms (Health, Capacity, Latency, Database & Step Scaling)
+  # ============================================================================
+  HighAsgCpuAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-asg-high-cpu'
+      AlarmDescription: Average EC2 Auto Scaling CPU exceeded 80% for 10 consecutive minutes.
+      Namespace: AWS/EC2
+      MetricName: CPUUtilization
+      Dimensions:
+        - Name: AutoScalingGroupName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AsgName'
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 2
+      DatapointsToAlarm: 2
+      Threshold: 80
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref OperationsAlertTopic
+      OKActions:
+        - !Ref OperationsAlertTopic
+
+  AlbTarget5xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-alb-target-5xx'
+      AlarmDescription: Application targets emitted 5 or more HTTP 5xx errors in 5 minutes.
+      Namespace: AWS/ApplicationELB
+      MetricName: HTTPCode_Target_5XX_Count
+      Dimensions:
+        - Name: LoadBalancer
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlbFullName'
+        - Name: TargetGroup
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-TargetGroupFullName'
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 5
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref OperationsAlertTopic
+
+  AlbUnhealthyHostsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-alb-unhealthy-targets'
+      AlarmDescription: One or more EC2 application targets reported unhealthy by ALB.
+      Namespace: AWS/ApplicationELB
+      MetricName: UnHealthyHostCount
+      Dimensions:
+        - Name: LoadBalancer
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlbFullName'
+        - Name: TargetGroup
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-TargetGroupFullName'
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 2
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref OperationsAlertTopic
+
+  RequestBurstScaleOutAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-step-scale-out-requests'
+      AlarmDescription: Sustained request spike per target triggers ASG Step Scaling scale-out.
+      Namespace: AWS/ApplicationELB
+      MetricName: RequestCountPerTarget
+      Dimensions:
+        - Name: TargetGroup
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-TargetGroupFullName'
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 3
+      Threshold: !Ref RequestBurstThresholdPerTarget
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-StepScaleOutArn'
+        - !Ref OperationsAlertTopic
+
+  RequestLowScaleInAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-step-scale-in-requests'
+      AlarmDescription: Sustained low request volume allows Step Scaling scale-in back to baseline.
+      Namespace: AWS/ApplicationELB
+      MetricName: RequestCountPerTarget
+      Dimensions:
+        - Name: TargetGroup
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-TargetGroupFullName'
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 3
+      Threshold: 50
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-StepScaleInArn'
+
+  RdsHighCpuAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-rds-high-cpu'
+      AlarmDescription: RDS Multi-AZ PostgreSQL CPU utilization exceeded 75% for 10 minutes.
+      Namespace: AWS/RDS
+      MetricName: CPUUtilization
+      Dimensions:
+        - Name: DBInstanceIdentifier
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DbInstanceId'
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 75
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref OperationsAlertTopic
+
+  RdsLowFreeableMemoryAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-rds-low-memory'
+      AlarmDescription: RDS PostgreSQL FreeableMemory dropped below 128 MiB.
+      Namespace: AWS/RDS
+      MetricName: FreeableMemory
+      Dimensions:
+        - Name: DBInstanceIdentifier
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DbInstanceId'
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 134217728
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref OperationsAlertTopic
+
+  # ============================================================================
+  # CloudWatch Unified Operations Dashboard (6 Widgets)
+  # ============================================================================
+  OperationsDashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub '${ProjectName}-${Environment}-operations'
+      DashboardBody:
+        Fn::Sub:
+          - |
+            {
+              "widgets": [
+                {
+                  "type": "metric",
+                  "x": 0, "y": 0, "width": 12, "height": 6,
+                  "properties": {
+                    "title": "EC2 Auto Scaling — CPU Utilization & Capacity",
+                    "region": "${AWS::Region}",
+                    "view": "timeSeries",
+                    "period": 60,
+                    "metrics": [
+                      ["AWS/EC2", "CPUUtilization", "AutoScalingGroupName", "${AsgName}", {"stat": "Average"}],
+                      ["AWS/AutoScaling", "GroupInServiceInstances", "AutoScalingGroupName", "${AsgName}", {"stat": "Average", "yAxis": "right"}]
+                    ]
+                  }
+                },
+                {
+                  "type": "metric",
+                  "x": 12, "y": 0, "width": 12, "height": 6,
+                  "properties": {
+                    "title": "ALB — Request Volume & P95 Response Latency",
+                    "region": "${AWS::Region}",
+                    "view": "timeSeries",
+                    "period": 60,
+                    "metrics": [
+                      ["AWS/ApplicationELB", "RequestCount", "LoadBalancer", "${AlbFullName}", {"stat": "Sum"}],
+                      [".", "TargetResponseTime", ".", ".", "TargetGroup", "${TargetGroupFullName}", {"stat": "p95", "yAxis": "right"}]
+                    ]
+                  }
+                },
+                {
+                  "type": "metric",
+                  "x": 0, "y": 6, "width": 12, "height": 6,
+                  "properties": {
+                    "title": "ALB — Healthy vs Unhealthy Targets & 5xx Errors",
+                    "region": "${AWS::Region}",
+                    "view": "timeSeries",
+                    "period": 60,
+                    "metrics": [
+                      ["AWS/ApplicationELB", "HealthyHostCount", "LoadBalancer", "${AlbFullName}", "TargetGroup", "${TargetGroupFullName}", {"stat": "Minimum"}],
+                      [".", "UnHealthyHostCount", ".", ".", ".", ".", {"stat": "Maximum"}],
+                      [".", "HTTPCode_Target_5XX_Count", ".", ".", ".", ".", {"stat": "Sum", "yAxis": "right"}]
+                    ]
+                  }
+                },
+                {
+                  "type": "metric",
+                  "x": 12, "y": 6, "width": 12, "height": 6,
+                  "properties": {
+                    "title": "AWS WAF — Allowed vs Blocked Requests",
+                    "region": "${AWS::Region}",
+                    "view": "timeSeries",
+                    "period": 300,
+                    "metrics": [
+                      ["AWS/WAFV2", "AllowedRequests", "WebACL", "${ProjectName}-${Environment}-alb-waf", "Region", "${AWS::Region}", "Rule", "ALL", {"stat": "Sum"}],
+                      [".", "BlockedRequests", ".", ".", ".", ".", ".", ".", {"stat": "Sum"}]
+                    ]
+                  }
+                },
+                {
+                  "type": "metric",
+                  "x": 0, "y": 12, "width": 12, "height": 6,
+                  "properties": {
+                    "title": "RDS PostgreSQL Multi-AZ — CPU & Connections",
+                    "region": "${AWS::Region}",
+                    "view": "timeSeries",
+                    "period": 60,
+                    "metrics": [
+                      ["AWS/RDS", "CPUUtilization", "DBInstanceIdentifier", "${DbInstanceId}", {"stat": "Average"}],
+                      [".", "DatabaseConnections", ".", ".", {"stat": "Average", "yAxis": "right"}]
+                    ]
+                  }
+                },
+                {
+                  "type": "metric",
+                  "x": 12, "y": 12, "width": 12, "height": 6,
+                  "properties": {
+                    "title": "RDS PostgreSQL — Freeable Memory & Storage Space",
+                    "region": "${AWS::Region}",
+                    "view": "timeSeries",
+                    "period": 300,
+                    "metrics": [
+                      ["AWS/RDS", "FreeableMemory", "DBInstanceIdentifier", "${DbInstanceId}", {"stat": "Average"}],
+                      [".", "FreeStorageSpace", ".", ".", {"stat": "Average", "yAxis": "right"}]
+                    ]
+                  }
+                }
+              ]
+            }
+          - AsgName:
+              Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AsgName'
+            AlbFullName:
+              Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlbFullName'
+            TargetGroupFullName:
+              Fn::ImportValue: !Sub '${ProjectName}-${Environment}-TargetGroupFullName'
+            DbInstanceId:
+              Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DbInstanceId'
+
+Outputs:
+  OperationsAlertTopicArn:
+    Description: SNS topic ARN for CloudPulse operational alarms
+    Value: !Ref OperationsAlertTopic
+  OperationsDashboardName:
+    Description: CloudWatch dashboard name
+    Value: !Ref OperationsDashboard

@@ -1,0 +1,179 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  CloudPulse Layer 02 — Multi-AZ Relational Database Tier.
+  Provisions an isolated Amazon RDS for PostgreSQL 16 Multi-AZ instance across
+  both isolated database subnets with encrypted gp3 storage, automated backups,
+  custom parameter group, and RDS-managed Secrets Manager credentials.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label:
+          default: Project & Environment
+        Parameters:
+          - ProjectName
+          - Environment
+      - Label:
+          default: Database Configuration
+        Parameters:
+          - DbInstanceClass
+          - DbEngineVersion
+          - DbName
+          - DbMasterUsername
+          - AllocatedStorageGiB
+          - MaxAllocatedStorageGiB
+          - MultiAZ
+          - BackupRetentionDays
+          - DeletionProtection
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: cloudpulse
+    AllowedPattern: '^[a-z][a-z0-9-]{2,20}$'
+  Environment:
+    Type: String
+    Default: prod
+    AllowedValues: [dev, staging, prod]
+  DbInstanceClass:
+    Type: String
+    Default: db.t4g.micro
+    Description: RDS DB instance class (Graviton t4g offers strong price-performance).
+  DbEngineVersion:
+    Type: String
+    Default: '16.4'
+    Description: PostgreSQL engine version.
+  DbName:
+    Type: String
+    Default: cloudpulsedb
+    AllowedPattern: '^[a-z][a-z0-9_]{2,30}$'
+    Description: Initial logical database name.
+  DbMasterUsername:
+    Type: String
+    Default: cp_admin
+    AllowedPattern: '^[a-z][a-z0-9_]{2,20}$'
+    Description: Master database username (password is generated and managed in Secrets Manager).
+  AllocatedStorageGiB:
+    Type: Number
+    Default: 20
+    MinValue: 20
+    MaxValue: 1000
+  MaxAllocatedStorageGiB:
+    Type: Number
+    Default: 100
+    MinValue: 20
+    MaxValue: 2000
+  MultiAZ:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: Enable synchronous Multi-AZ standby replication with automatic DNS failover.
+  BackupRetentionDays:
+    Type: Number
+    Default: 7
+    MinValue: 1
+    MaxValue: 35
+  DeletionProtection:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Enable deletion protection in production; keep false for easy lab teardown.
+
+Conditions:
+  IsMultiAZ: !Equals [!Ref MultiAZ, 'true']
+  IsDeletionProtected: !Equals [!Ref DeletionProtection, 'true']
+
+Resources:
+  DbSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupName: !Sub '${ProjectName}-${Environment}-db-subnet-group'
+      DBSubnetGroupDescription: Isolated Multi-AZ database subnets for CloudPulse PostgreSQL
+      SubnetIds:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DataSubnetA'
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DataSubnetB'
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectName}-${Environment}-db-subnet-group'
+        - Key: Project
+          Value: !Ref ProjectName
+
+  DbParameterGroup:
+    Type: AWS::RDS::DBParameterGroup
+    Properties:
+      Family: postgres16
+      Description: Production PostgreSQL 16 parameter group enforcing TLS in transit and slow-query logging
+      Parameters:
+        rds.force_ssl: '1'
+        log_min_duration_statement: '1000'
+        log_connections: '1'
+        log_disconnections: '1'
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectName}-${Environment}-pg16-params'
+
+  PostgresDatabase:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Snapshot
+    Properties:
+      DBInstanceIdentifier: !Sub '${ProjectName}-${Environment}-pg'
+      Engine: postgres
+      EngineVersion: !Ref DbEngineVersion
+      DBInstanceClass: !Ref DbInstanceClass
+      DBParameterGroupName: !Ref DbParameterGroup
+      DBSubnetGroupName: !Ref DbSubnetGroup
+      VPCSecurityGroups:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DbSecurityGroup'
+      DBName: !Ref DbName
+      MasterUsername: !Ref DbMasterUsername
+      ManageMasterUserPassword: true
+      StorageType: gp3
+      AllocatedStorage: !Ref AllocatedStorageGiB
+      MaxAllocatedStorage: !Ref MaxAllocatedStorageGiB
+      StorageEncrypted: true
+      PubliclyAccessible: false
+      MultiAZ: !If [IsMultiAZ, true, false]
+      BackupRetentionPeriod: !Ref BackupRetentionDays
+      PreferredBackupWindow: '03:00-04:00'
+      PreferredMaintenanceWindow: 'sun:04:30-sun:05:30'
+      AutoMinorVersionUpgrade: true
+      CopyTagsToSnapshot: true
+      DeletionProtection: !If [IsDeletionProtected, true, false]
+      EnableCloudwatchLogsExports:
+        - postgresql
+        - upgrade
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectName}-${Environment}-pg'
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+
+Outputs:
+  DbInstanceIdentifier:
+    Description: RDS DB instance identifier
+    Value: !Ref PostgresDatabase
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DbInstanceId'
+  DbEndpointAddress:
+    Description: Private DNS endpoint for the RDS Multi-AZ instance
+    Value: !GetAtt PostgresDatabase.Endpoint.Address
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DbEndpoint'
+  DbEndpointPort:
+    Description: PostgreSQL listening port
+    Value: !GetAtt PostgresDatabase.Endpoint.Port
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DbPort'
+  DbName:
+    Description: Logical database name
+    Value: !Ref DbName
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DbName'
+  DbMasterSecretArn:
+    Description: Secrets Manager ARN for RDS-managed master credentials
+    Value: !GetAtt PostgresDatabase.MasterUserSecret.SecretArn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DbSecretArn'

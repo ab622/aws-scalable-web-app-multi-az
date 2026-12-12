@@ -1,0 +1,33 @@
+{
+  "Environment": "prod",
+  "ProjectName": "cloudpulse",
+  "Network": {
+    "VpcCidr": "10.10.0.0/16",
+    "HighAvailabilityNat": "true",
+    "FlowLogsRetentionDays": "30",
+    "AppPort": "8000"
+  },
+  "Database": {
+    "DbInstanceClass": "db.t4g.small",
+    "DbEngineVersion": "16.4",
+    "MultiAZ": "true",
+    "AllocatedStorageGiB": "20",
+    "MaxAllocatedStorageGiB": "100",
+    "BackupRetentionDays": "7",
+    "DeletionProtection": "true"
+  },
+  "StaticCdn": {
+    "PriceClass": "PriceClass_100"
+  },
+  "Compute": {
+    "InstanceType": "t3.small",
+    "MinSize": "2",
+    "DesiredCapacity": "2",
+    "MaxSize": "6",
+    "TargetCpuUtilization": "50",
+    "WafRateLimitPer5Min": "1500"
+  },
+  "Observability": {
+    "RequestBurstThresholdPerTarget": "400"
+  }
+}
