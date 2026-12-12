@@ -1,12 +1,12 @@
 # Deployment, Validation & Failover Runbook — CloudPulse
 
-> **Important Notice**: This repository is delivered as a **locally validated AWS CloudFormation reference architecture**. Deploying the stacks to an AWS account provisions billable resources (see [Cost Estimation](cost-estimation.md)). Always test in a sandbox/training account and run `./scripts/destroy.sh` when finished.
+> **Important Notice**: This repository is delivered as a **locally validated Dual-IaC (`AWS CloudFormation` + `Terraform`) reference architecture**. Deploying to an AWS account provisions billable resources (see [Cost Estimation](cost-estimation.md)). Always test in a sandbox/training account and run `./scripts/destroy.sh` (CloudFormation) or `./scripts/destroy-tf.sh` (Terraform) when finished.
 
 ---
 
 ## 1. Local Validation (No AWS Account Required)
 
-Before touching any AWS account, verify parameter schemas, cross-stack Export/Import links, CloudFormation lint rules, and application unit tests locally:
+Before touching any AWS account, verify parameter schemas, cross-stack Export/Import links, CloudFormation lint rules, Terraform formatting/validation, and application unit tests locally:
 
 ```bash
 # Optional: create a clean virtual environment for cfn-lint & Flask tests
@@ -14,7 +14,7 @@ python3 -m venv .venv
 source .venv/bin/activate
 pip install cfn-lint -r app/requirements.txt
 
-# Run the complete validation suite
+# Run the complete validation suite (CloudFormation + Terraform + Unit Tests)
 ./scripts/validate.sh
 ```
 
@@ -22,6 +22,7 @@ Expected result:
 - `infra/parameters/dev.json` & `prod.json` parse cleanly.
 - All `26` CloudFormation Exports and `22` cross-stack `Fn::ImportValue` references match.
 - `cfn-lint -c I -- infra/stacks/*.yaml` passes with **0 errors, 0 warnings, 0 info findings**.
+- `terraform fmt -check -recursive infra/terraform` & `terraform validate` pass cleanly.
 - All `5` unit tests in `app/tests/test_app.py` pass (`OK`).
 
 ### Run the Application Locally (SQLite Mode)
@@ -67,6 +68,20 @@ DB_BACKEND=sqlite DISABLE_IMDS=true python3 app/app.py
 5. Deploys `04-compute-and-alb.yaml` (WAFv2, ALB + Layer 7 rules, EC2 Launch Template, ASG, Route 53).
 6. Deploys `05-observability.yaml` (SNS Topic, 7 CloudWatch Alarms, 6-widget Operations Dashboard) and invalidates CloudFront cache.
 
+### Option B: Deploy with Terraform (Modular 5-Layer IaC)
+
+```bash
+# Automated deploy (provisions base layers, uploads static assets & app bundle to S3, then applies full stack)
+./scripts/deploy-tf.sh --env prod --region us-east-1 --alert-email ops@example.com
+
+# Or run Terraform directly (preview changes first)
+cd infra/terraform
+terraform init
+terraform plan -var-file=environments/prod.tfvars
+```
+
+> For production teams, uncomment the `backend "s3"` block in `infra/terraform/versions.tf` to enable encrypted remote state storage with native S3 lockfiles (`use_lockfile = true`).
+
 ---
 
 ## 3. Post-Deployment Verification Checklist
@@ -97,10 +112,18 @@ Then validate each architectural objective in the AWS Console / CLI:
 
 ## 4. Safe Teardown (Stop All Charges)
 
+### CloudFormation Teardown
 Delete all 5 stacks in reverse dependency order and empty the versioned S3 bucket:
 
 ```bash
 ./scripts/destroy.sh prod us-east-1
 ```
 
-> If `DeletionProtection` was enabled on RDS (`prod.json`), disable deletion protection on the RDS instance first via `aws rds modify-db-instance --db-instance-identifier cloudpulse-prod-pg --no-deletion-protection --apply-immediately` before running `destroy.sh`.
+### Terraform Teardown
+Empty the versioned S3 bucket and destroy all Terraform-managed resources:
+
+```bash
+./scripts/destroy-tf.sh prod us-east-1
+```
+
+> If `DeletionProtection` / `db_deletion_protection` was enabled on RDS (`prod.json` / `prod.tfvars`), disable deletion protection on the RDS instance first via `aws rds modify-db-instance --db-instance-identifier cloudpulse-prod-pg --no-deletion-protection --apply-immediately` before running teardown.

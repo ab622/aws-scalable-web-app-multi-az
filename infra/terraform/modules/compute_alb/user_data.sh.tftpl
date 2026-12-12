@@ -1,0 +1,42 @@
+#!/bin/bash
+set -euxo pipefail
+
+dnf update -y
+dnf install -y python3 python3-pip awscli
+
+mkdir -p /opt/cloudpulse
+aws s3 cp "s3://${static_bucket}/releases/app.tar.gz" /tmp/app.tar.gz --region "${aws_region}"
+tar -xzf /tmp/app.tar.gz -C /opt/cloudpulse
+
+python3 -m venv /opt/cloudpulse/venv
+/opt/cloudpulse/venv/bin/pip install --no-cache-dir -r /opt/cloudpulse/requirements.txt
+
+cat <<'EOF' > /etc/systemd/system/cloudpulse.service
+[Unit]
+Description=CloudPulse Gunicorn Web Application
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ec2-user
+WorkingDirectory=/opt/cloudpulse
+Environment="AWS_REGION=${aws_region}"
+Environment="APP_ENV=${environment}"
+Environment="DB_BACKEND=postgres"
+Environment="DB_HOST=${db_endpoint}"
+Environment="DB_PORT=${db_port}"
+Environment="DB_NAME=${db_name}"
+Environment="DB_SECRET_ARN=${db_secret_arn}"
+Environment="STATIC_CDN_URL=https://${cloudfront_domain}"
+ExecStart=/opt/cloudpulse/venv/bin/gunicorn --workers 3 --bind 0.0.0.0:${app_port} --access-logfile - --error-logfile - app:app
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+chown -R ec2-user:ec2-user /opt/cloudpulse
+systemctl daemon-reload
+systemctl enable --now cloudpulse.service

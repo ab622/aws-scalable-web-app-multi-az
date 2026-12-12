@@ -4,7 +4,7 @@
 
 **مشروع تخرج شهادة `AWS Solutions Architect - Associate (SAA-C03)` · المشروع الأول**
 
-**CloudPulse** هو تصميم مرجعي بمستوى الإنتاج (Production-Grade) لتطبيق ويب عديم الحالة (`Stateless`) لإدارة ومتابعة حالة الخدمات والحوادث التشغيلية، مبني بالكامل كـ `Infrastructure as Code` باستخدام **5 قوالب `AWS CloudFormation` مقسّمة إلى طبقات** ومفحوصة آلياً عبر `cfn-lint`.
+**CloudPulse** هو تصميم مرجعي بمستوى الإنتاج (Production-Grade) لتطبيق ويب عديم الحالة (`Stateless`) لإدارة ومتابعة حالة الخدمات والحوادث التشغيلية، مبني بالكامل كـ **Infrastructure as Code (`Dual-IaC`)** بتطابق كامل عبر **5 قوالب `AWS CloudFormation` مقسّمة إلى طبقات** و**5 Modules باستخدام `Terraform`** مع فحص آلي عبر `GitHub Actions`.
 
 ---
 
@@ -55,9 +55,11 @@
 - [docs/architecture-decisions.md](docs/architecture-decisions.md): سجل القرارات المعمارية (`ADRs`) والمفاضلات الهندسية.
 - [docs/cost-estimation.md](docs/cost-estimation.md): التقدير الشهري للتكلفة (بيئة الإنتاج مقابل بيئة التطوير) وطرق ترشيد النفقات.
 - [docs/deployment-and-validation.md](docs/deployment-and-validation.md): دليل التحقق المحلي، النشر على `AWS`، اختبارات الـ Failover، وحذف الموارد.
-- `infra/stacks/`: قوالب `CloudFormation` الخمسة (`01-network.yaml` حتى `05-observability.yaml`).
+- `infra/stacks/`: قوالب `AWS CloudFormation` الخمسة (`01-network.yaml` حتى `05-observability.yaml`).
+- `infra/terraform/`: البنية التحتية الكاملة بـ `Terraform` (5 Modules مطابقة 1:1 مع ملفات `prod.tfvars` و`dev.tfvars`).
 - `app/`: كود تطبيق `Flask` والملفات الثابتة والاختبارات الآلية (`app/tests/test_app.py`).
-- `scripts/`: سكربتات التحقق المحلي والنشر والتحقق والحذف (`validate.sh`, `deploy.sh`, `verify.sh`, `destroy.sh`).
+- `scripts/`: سكربتات التحقق والنشر والحذف لكل من `CloudFormation` و`Terraform` (`validate.sh`, `deploy.sh`, `deploy-tf.sh`, `verify.sh`, `destroy.sh`, `destroy-tf.sh`).
+- `.github/workflows/validate.yml`: فحص CI تلقائي لقوالب `CloudFormation` وأكواد `Terraform` واختبارات التطبيق.
 
 ---
 

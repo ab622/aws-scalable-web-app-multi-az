@@ -57,3 +57,13 @@ This document records the core engineering decisions, evaluated alternatives, an
 
 - **Decision**: Configure `AppDnsAliasRecord` as an `A` Alias record with `EvaluateTargetHealth: true`, alongside a standalone `AWS::Route53::HealthCheck` probing `/health`.
 - **Rationale**: Route 53 does not allow attaching `HealthCheckId` directly to a Simple Routing Alias record (`EvaluateTargetHealth: true` natively evaluates ALB target group health). Keeping the Route 53 Health Check decoupled ensures 100% valid CloudFormation deployment while providing external global endpoint probes and latency metrics.
+
+---
+
+## ADR-08: Dual Infrastructure as Code (Layered CloudFormation + Modular Terraform)
+
+- **Decision**: Maintain **1:1 architectural parity** across two production IaC implementations: 5 layered AWS CloudFormation templates (`infra/stacks/`) and a 5-module Terraform composition (`infra/terraform/`).
+- **Rationale**:
+  - **AWS CloudFormation** aligns natively with AWS SAA-C03, requires zero external state storage, and integrates directly with AWS StackSets and drift detection.
+  - **Terraform** is the industry standard for multi-environment modular infrastructure, offering declarative `terraform plan` previews, strict variable validation blocks, clean module boundaries (`network`, `database`, `static_cdn`, `compute_alb`, `observability`), and S3 native state locking (`use_lockfile = true`).
+- **Trade-off**: Maintaining two IaC engines requires disciplined parity; automated CI checks (`.github/workflows/validate.yml`) and `./scripts/validate.sh` continuously verify both CloudFormation (`cfn-lint` + Export/Import checks) and Terraform (`terraform fmt -check` + `terraform validate`).

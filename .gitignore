@@ -21,5 +21,19 @@ venv/
 .env.local
 infra/parameters/*.local.json
 
+# Terraform (never commit provider plugins, state files, plans, or local secrets)
+**/.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+crash.log
+crash.*.log
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+*.local.tfvars
+.terraform.lock.hcl
+
 # Course reference brief (excluded from public repository)
 SAA - Projects Ideas.pdf
