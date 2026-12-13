@@ -74,8 +74,7 @@ See [docs/network-design.md](docs/network-design.md) for the complete Security G
 
 ```text
 .
-├── README.md                              # Complete architecture & engineering documentation (English)
-├── README.ar.md                           # Concise Arabic project overview
+├── README.md                              # Complete architecture & engineering documentation
 ├── LICENSE                                # MIT License
 ├── app/                                   # CloudPulse stateless Python web application
 │   ├── app.py                             # Flask routes (/, /health, /api/v1/status, /api/v1/incidents) + IMDSv2
@@ -208,7 +207,6 @@ Full deployment instructions, custom domain HTTPS setup, and Multi-AZ failover d
 - [Architecture Decision Records (ADRs)](docs/architecture-decisions.md)
 - [Monthly Cost Estimation & Optimization](docs/cost-estimation.md)
 - [Deployment, Validation Checklist & Failover Runbook](docs/deployment-and-validation.md)
-- [النسخة العربية المختصرة (Arabic Overview)](README.ar.md)
 
 ---
 
